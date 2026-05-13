@@ -176,8 +176,9 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			}, userSecret)
 			if err != nil {
 				if errors.IsNotFound(err) {
-					log.Error(err, fmt.Sprintf("the secret %s was not found in namespace %s", secretName, instance.Namespace))
-					return reconcile.Result{}, nil
+					notFoundErr := fmt.Errorf("the secret %s was not found in namespace %s", secretName, instance.Namespace)
+					log.Error(notFoundErr, "secret referenced by caseManagementAccountSecretRef does not exist")
+					return r.ManageError(ctx, instance, notFoundErr)
 				}
 				log.Error(err, fmt.Sprintf("Error getting secret (%s)", secretName))
 				return reconcile.Result{Requeue: true}, err
