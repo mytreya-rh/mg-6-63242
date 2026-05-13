@@ -484,7 +484,11 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		{
-			name: "reconcile_job_not_found_user_secret_missing_no_requeue",
+			// Regression test: MustGather must surface an error condition when
+			// caseManagementAccountSecretRef points to a Secret that doesn't exist.
+			// Previously this returned nil (silent failure); now it must call ManageError
+			// so the error is visible in .status.conditions.
+			name: "reconcile_job_not_found_user_secret_missing_sets_error_condition",
 			setupEnv: func(t *testing.T) {
 				t.Setenv("OPERATOR_IMAGE", "img")
 			},
@@ -510,9 +514,70 @@ func TestReconcile(t *testing.T) {
 				}
 				return []client.Object{mg, cv}
 			},
-			interceptors:   func() interceptClient { return interceptClient{} },
-			expectError:    false,
-			expectResult:   reconcile.Result{},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  true,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				mg := &mustgatherv1alpha1.MustGather{}
+				if err := cl.Get(context.TODO(), types.NamespacedName{Name: "example-mustgather", Namespace: "ns"}, mg); err != nil {
+					t.Fatalf("failed to get MustGather after reconcile: %v", err)
+				}
+				var found bool
+				for _, c := range mg.Status.Conditions {
+					if c.Type == "ReconcileError" {
+						found = true
+						if c.Status != metav1.ConditionTrue {
+							t.Errorf("ReconcileError condition status = %v, want True", c.Status)
+						}
+						break
+					}
+				}
+				if !found {
+					t.Errorf("expected ReconcileError condition to be set on MustGather status, got conditions: %v", mg.Status.Conditions)
+				}
+			},
+		},
+		{
+			// Covers the else-path of the IsNotFound check: a non-NotFound error
+			// getting the secret should requeue and return an error.
+			name: "reconcile_job_not_found_user_secret_get_error_requeues",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				mg := &mustgatherv1alpha1.MustGather{
+					ObjectMeta: metav1.ObjectMeta{Name: "example-mustgather", Namespace: "ns", Finalizers: []string{mustGatherFinalizer}},
+					Spec: mustgatherv1alpha1.MustGatherSpec{
+						ServiceAccountRef: corev1.LocalObjectReference{Name: "default"},
+						UploadTarget: &mustgatherv1alpha1.UploadTargetSpec{
+							Type: mustgatherv1alpha1.UploadTypeSFTP,
+							SFTP: &mustgatherv1alpha1.SFTPSpec{
+								CaseID:                         "12345678",
+								CaseManagementAccountSecretRef: corev1.LocalObjectReference{Name: "sec"},
+							},
+						},
+					},
+				}
+				cv := &configv1.ClusterVersion{
+					ObjectMeta: metav1.ObjectMeta{Name: "version"},
+					Status: configv1.ClusterVersionStatus{
+						History: []configv1.UpdateHistory{{State: "Completed", Version: "1.2.3"}},
+					},
+				}
+				return []client.Object{mg, cv}
+			},
+			interceptors: func() interceptClient {
+				return interceptClient{
+					onGet: func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+						if _, ok := obj.(*corev1.Secret); ok {
+							return errors.New("API server error fetching secret")
+						}
+						return nil
+					},
+				}
+			},
+			expectError:    true,
+			expectResult:   reconcile.Result{Requeue: true},
 			postTestChecks: func(t *testing.T, cl client.Client) {},
 		},
 		{
